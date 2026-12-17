@@ -1,5 +1,3 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { PopToRootType, showHUD } from "@raycast/api";
 import { runAppleScript } from "@raycast/utils";
 
@@ -51,18 +49,28 @@ function find(element, depth, matches) {
   return null;
 }
 
+// Duet が別のデスクトップにあると AXWindows は空になるが、AXMainWindow からは届く。
+function mainWindow(app) {
+  const windows = attribute(app, "AXWindows");
+  const candidates = [attribute(app, "AXMainWindow"), attribute(app, "AXFocusedWindow")];
+  for (let i = 0; windows && i < windows.count; i++) candidates.push(windows.objectAtIndex(i));
+  return candidates.find((window) => window && value(window, "AXIdentifier") === "main") || null;
+}
+
 // 入力欄は横のパネルや別ウィンドウにもあるため、メインウィンドウの最初のものに決める。
 function mainChatInput(bundleId) {
   const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(bundleId);
   if (apps.count == 0) return null;
-  const app = $.AXUIElementCreateApplication(apps.objectAtIndex(0).processIdentifier);
-  const windows = attribute(app, "AXWindows");
-  for (let i = 0; windows && i < windows.count; i++) {
-    const window = windows.objectAtIndex(i);
-    if (value(window, "AXIdentifier") !== "main") continue;
-    return find(window, 30, (e) => value(e, "AXRole") === "AXTextArea" && value(e, "AXIdentifier") === "chat-input");
-  }
-  return null;
+  const window = mainWindow($.AXUIElementCreateApplication(apps.objectAtIndex(0).processIdentifier));
+  const isChatInput = (e) => value(e, "AXRole") === "AXTextArea" && value(e, "AXIdentifier") === "chat-input";
+  return window && find(window, 30, isChatInput);
+}
+
+// 作業中のアプリから切り替わらないよう、前面に出さずに開く。
+function openInBackground(bundleId) {
+  const app = Application.currentApplication();
+  app.includeStandardAdditions = true;
+  app.doShellScript("/usr/bin/open -g -b " + bundleId);
 }
 
 function text(input) {
@@ -89,7 +97,11 @@ function run(argv) {
   // 権限がなければ macOS の許可ダイアログを出す。
   if (!$.AXIsProcessTrustedWithOptions($({ AXTrustedCheckOptionPrompt: true }))) return "no-permission";
 
-  const input = waitFor(20, () => mainChatInput(bundleId));
+  let input = mainChatInput(bundleId);
+  if (!input) {
+    openInBackground(bundleId);
+    input = waitFor(20, () => mainChatInput(bundleId));
+  }
   if (!input) return "no-input";
 
   // 書きかけの下書きを消したり、一緒に送ったりしない。
@@ -128,9 +140,6 @@ export async function sendToDuet(message: string): Promise<void> {
   if (!body) {
     throw new Error("メッセージが空です。");
   }
-
-  // 別のデスクトップにあるウィンドウは操作できないので、先に前面へ出す。未起動なら起動する。
-  await promisify(execFile)("/usr/bin/open", ["-b", BUNDLE_ID]);
 
   const result = await runAppleScript(SCRIPT, [BUNDLE_ID, body], {
     language: "JavaScript",
